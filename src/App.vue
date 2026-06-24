@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from "vue";
+import { ref, computed, onMounted, onUnmounted } from "vue";
 import GifEditorPage from "./views/GifEditorPage.vue";
 
 const isMaximized = ref(false);
+// 平台检测: darwin = macOS, win32 = Windows
+const isMac = computed(() => navigator.platform.toLowerCase().includes("mac"));
 
 const minimize = () => window.electronAPI?.minimize();
 const toggleMaximize = () => {
@@ -23,9 +25,9 @@ onMounted(async () => {
 
 <template>
   <div class="app-shell">
-    <div class="titlebar">
-      <!-- 红绿灯 -->
-      <div class="traffic-lights">
+    <div class="titlebar" :class="{ 'titlebar-win': !isMac }">
+      <!-- macOS: 红绿灯 (左侧) -->
+      <div v-if="isMac" class="traffic-lights">
         <button class="tl-btn close" @click="closeWin">
           <svg
             viewBox="0 0 12 12"
@@ -76,6 +78,7 @@ onMounted(async () => {
           </svg>
         </button>
       </div>
+
       <!-- 标题 -->
       <div class="titlebar-title">
         <svg
@@ -95,6 +98,58 @@ onMounted(async () => {
           <line x1="2" y1="17" x2="7" y2="17" />
         </svg>
         <span class="titlebar-text">GIF 工具箱</span>
+      </div>
+
+      <!-- Windows: 原生风格控制按钮 (右侧) -->
+      <div v-if="!isMac" class="win-controls">
+        <button class="win-btn minimize" @click="minimize">
+          <svg
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.2"
+            stroke-linecap="round"
+          >
+            <line x1="2" y1="6" x2="10" y2="6" />
+          </svg>
+        </button>
+        <button class="win-btn maximize" @click="toggleMaximize">
+          <svg
+            v-if="!isMaximized"
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect x="1.5" y="1.5" width="9" height="9" rx="0.5" />
+          </svg>
+          <svg
+            v-else
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect x="2.5" y="1.5" width="8" height="8" rx="0.5" />
+            <polyline points="1.5 3.5 1.5 10.5 8.5 10.5" />
+          </svg>
+        </button>
+        <button class="win-btn close" @click="closeWin">
+          <svg
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          >
+            <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" />
+            <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" />
+          </svg>
+        </button>
       </div>
     </div>
     <div class="app-body">
@@ -129,7 +184,7 @@ body {
   border-radius: 0;
   overflow: hidden;
   /* Slightly darker, more opaque background for the whole window */
-  background: rgba(220, 220, 228, 0.82);
+  background: rgba(250, 250, 252, 0.92);
   backdrop-filter: blur(60px) saturate(200%);
   -webkit-backdrop-filter: blur(60px) saturate(200%);
 }
@@ -227,6 +282,55 @@ body {
   flex: 1;
   overflow-y: auto;
   -webkit-app-region: no-drag;
+}
+
+/* ====== Windows titlebar: controls on the right ====== */
+.titlebar-win {
+  justify-content: flex-start;
+}
+
+.titlebar-win .titlebar-title {
+  position: relative;
+  left: auto;
+  top: auto;
+  transform: none;
+  margin-left: 16px;
+  padding-left: 0;
+}
+
+.win-controls {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+  -webkit-app-region: no-drag;
+  z-index: 2;
+}
+
+.win-btn {
+  width: 46px;
+  height: 32px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(0, 0, 0, 0.6);
+  transition:
+    background 0.1s,
+    color 0.15s;
+}
+.win-btn svg {
+  width: 10px;
+  height: 10px;
+}
+.win-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
+  color: rgba(0, 0, 0, 0.85);
+}
+.win-btn.close:hover {
+  background: #e81123;
+  color: #fff;
 }
 
 /* Custom scrollbar */

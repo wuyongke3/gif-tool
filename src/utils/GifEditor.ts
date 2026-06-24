@@ -1,4 +1,5 @@
-import gifsicle from 'gifsicle-wasm-browser';
+import gifsicle from "gifsicle-wasm-browser";
+import { parseGIF, decompressFrames } from "gifuct-js";
 
 export interface GifInfo {
   width: number;
@@ -20,8 +21,13 @@ export interface GifFrameInfo {
  * Parse the text output of gifsicle --info command
  * Returns structured GIF information
  */
-function parseGifInfoText(infoText: string, fileSize: number, defaultWidth: number, defaultHeight: number): GifInfo {
-  const lines = infoText.split('\n');
+function parseGifInfoText(
+  infoText: string,
+  fileSize: number,
+  defaultWidth: number,
+  defaultHeight: number,
+): GifInfo {
+  const lines = infoText.split("\n");
   let width = defaultWidth;
   let height = defaultHeight;
   let frameCount = 0;
@@ -59,33 +65,62 @@ function parseGifInfoText(infoText: string, fileSize: number, defaultWidth: numb
 
 class GifEditor {
   /**
-   * Get GIF file information
+   * Get GIF file information using gifuct-js (accurate frame count & delays)
    */
   async getGifInfo(file: File): Promise<GifInfo> {
     const dimensions = await this._getDimensions(file);
 
     try {
-      // Use gifsicle --info to get detailed info
+      const buffer = await file.arrayBuffer();
+      const gif = parseGIF(buffer);
+      const frames = decompressFrames(gif, false);
+
+      const delays = frames.map((f) => f.delay || 10);
+
+      return {
+        width: dimensions.width,
+        height: dimensions.height,
+        frameCount: frames.length,
+        fileSize: file.size,
+        loopCount: (gif as any).gce?.loopCount ?? 0,
+        delays,
+      };
+    } catch (error) {
+      console.error("[getGifInfo] error, using fallback:", error);
+      // Fallback to gifsicle-based approach
+      return this._getGifInfoFallback(file, dimensions);
+    }
+  }
+
+  /**
+   * Fallback: get GIF info via gifsicle when gifuct-js fails
+   */
+  private async _getGifInfoFallback(
+    file: File,
+    dimensions: { width: number; height: number },
+  ): Promise<GifInfo> {
+    try {
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`--info input.gif -o /out/info.txt`]
+        input: [{ file, name: "input.gif" }],
+        command: [`--info input.gif -o /out/info.txt`],
       });
 
-      console.log('[getGifInfo] result files:', result.map(f => f.name));
-
-      // --info outputs to stdout, which gifsicle-wasm-browser captures as a text file
-      // Find any text-like file in the result
       for (const f of result) {
-        if (f.type === 'text/plain' || f.name.endsWith('.txt') || f.name === 'info.txt') {
+        if (
+          f.type === "text/plain" ||
+          f.name.endsWith(".txt") ||
+          f.name === "info.txt"
+        ) {
           const text = await f.text();
-          console.log('[getGifInfo] info text:', text);
-          return parseGifInfoText(text, file.size, dimensions.width, dimensions.height);
+          return parseGifInfoText(
+            text,
+            file.size,
+            dimensions.width,
+            dimensions.height,
+          );
         }
       }
 
-      // If no text output, check if the single result is the input file (info output went to stdout somehow)
-      // Fallback: use -e to count frames
-      console.log('[getGifInfo] no text output, using explode fallback');
       const frameCount = await this.getFrameCount(file);
       return {
         width: dimensions.width,
@@ -93,18 +128,17 @@ class GifEditor {
         frameCount: frameCount || 1,
         fileSize: file.size,
         loopCount: 0,
-        delays: Array(frameCount || 1).fill(10)
+        delays: Array(frameCount || 1).fill(10),
       };
     } catch (error) {
-      console.error('[getGifInfo] error, using fallback:', error);
-      const frameCount = await this.getFrameCount(file).catch(() => 1);
+      console.error("[getGifInfoFallback] error:", error);
       return {
         width: dimensions.width,
         height: dimensions.height,
-        frameCount,
+        frameCount: 1,
         fileSize: file.size,
         loopCount: 0,
-        delays: Array(frameCount).fill(10)
+        delays: [10],
       };
     }
   }
@@ -117,44 +151,85 @@ class GifEditor {
       // -e explodes output as /out/frame.000, /out/frame.001, etc.
       // These files are in /out/ so they'll appear in result
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`-e input.gif -o /out/frame.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`-e input.gif -o /out/frame.gif`],
       });
       // Count non-text output files (frame files don't end with .gif)
-      return result.filter(f => !f.name.endsWith('.txt') && !f.name.endsWith('.json')).length;
+      return result.filter(
+        (f) => !f.name.endsWith(".txt") && !f.name.endsWith(".json"),
+      ).length;
     } catch (error) {
-      console.error('getFrameCount error:', error);
+      console.error("getFrameCount error:", error);
       return Math.max(1, Math.floor(file.size / 10000));
     }
   }
 
   /**
-   * Extract all frames from a GIF, returning individual frame blobs and their delays
-   * 抽帧功能
+   * Extract all frames from a GIF as complete composited images.
+   * Uses gifuct-js for accurate parsing and Canvas compositing with proper
+   * disposal method handling — this fixes the issue where gifsicle -e outputs
+   * raw partial-frame patches instead of full-canvas images.
    */
-  async extractFrames(file: File): Promise<{ frames: Blob[]; delays: number[] }> {
-    try {
-      // -U unoptimize, -e explode into /out/frame.000, frame.001, ...
-      const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`-U -e input.gif -o /out/frame.gif`]
-      });
+  async extractFrames(
+    file: File,
+  ): Promise<{ frames: Blob[]; delays: number[] }> {
+    const buffer = await file.arrayBuffer();
+    const gif = parseGIF(buffer);
+    const rawFrames = decompressFrames(gif, true); // buildImagePatches=true
 
-      // Frame files from -e: frame.000, frame.001, etc. (NOT .gif extension)
-      const frames = result.filter(f => f.name !== 'input.gif' && f.type.startsWith('image/'));
-      // Sort by name to maintain order
-      frames.sort((a, b) => a.name.localeCompare(b.name));
-
-      // Extract delay info from GIF info
-      let delays: number[] = [];
-      const info = await this.getGifInfo(file);
-      delays = info.delays.length === frames.length ? info.delays : Array(frames.length).fill(10);
-
-      return { frames: frames.map(f => f as Blob), delays };
-    } catch (error) {
-      console.error('extractFrames error:', error);
-      throw error;
+    if (!rawFrames.length) {
+      throw new Error("GIF 中没有找到帧数据");
     }
+
+    const width = gif.lsd.width;
+    const height = gif.lsd.height;
+    const delays: number[] = rawFrames.map((f) => f.delay || 10);
+
+    // Offscreen canvas for compositing full frames
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d")!;
+
+    // Previous canvas snapshot for disposal method 3 (restore to previous)
+    let previousCanvasData: ImageData | null = null;
+
+    const frameBlobs: Blob[] = [];
+
+    for (let i = 0; i < rawFrames.length; i++) {
+      const frame = rawFrames[i];
+      const { dims, patch, disposalType } = frame;
+
+      // Save current state before drawing (for disposal method 3)
+      if (disposalType === 3) {
+        previousCanvasData = ctx.getImageData(0, 0, width, height);
+      }
+
+      // Draw the frame patch onto the canvas at its correct position
+      if (patch) {
+        const imgData = ctx.createImageData(dims.width, dims.height);
+        imgData.data.set(patch);
+        ctx.putImageData(imgData, dims.left, dims.top);
+      }
+
+      // Capture the fully composited frame as PNG blob
+      const blob = await new Promise<Blob>((resolve) => {
+        canvas.toBlob((b) => resolve(b!), "image/png");
+      });
+      frameBlobs.push(blob);
+
+      // Handle disposal method AFTER capturing the frame
+      if (disposalType === 2) {
+        // Restore to background color (clear the area this frame covered)
+        ctx.clearRect(dims.left, dims.top, dims.width, dims.height);
+      } else if (disposalType === 3 && previousCanvasData) {
+        // Restore to previous canvas state
+        ctx.putImageData(previousCanvasData, 0, 0);
+      }
+      // disposalType 0/1: do nothing, leave pixels in place for next frame
+    }
+
+    return { frames: frameBlobs, delays };
   }
 
   /**
@@ -163,7 +238,7 @@ class GifEditor {
    * E.g. step=3: keep 0,1, delete 2; keep 3,4, delete 5; ...
    */
   async removeEveryNthFrame(file: File, n: number): Promise<File> {
-    if (n < 1) throw new Error('间隔必须 ≥ 1');
+    if (n < 1) throw new Error("间隔必须 ≥ 1");
     const info = await this.getGifInfo(file);
     const indicesToRemove: number[] = [];
     for (let i = 0; i < info.frameCount; i++) {
@@ -175,7 +250,7 @@ class GifEditor {
     }
     if (indicesToRemove.length === 0) return file;
     if (indicesToRemove.length >= info.frameCount) {
-      throw new Error('不能删除所有帧');
+      throw new Error("不能删除所有帧");
     }
     return this.removeFrames(file, indicesToRemove);
   }
@@ -192,28 +267,31 @@ class GifEditor {
       // Use gifsicle's frame selection syntax: #0 #1-3 #5 etc.
       const info = await this.getGifInfo(file);
       const allIndices = Array.from({ length: info.frameCount }, (_, i) => i);
-      const keepIndices = allIndices.filter(i => !indicesToRemove.includes(i));
+      const keepIndices = allIndices.filter(
+        (i) => !indicesToRemove.includes(i),
+      );
 
       if (keepIndices.length === 0) {
-        throw new Error('不能删除所有帧');
+        throw new Error("不能删除所有帧");
       }
 
       // Build frame selection string
       const frameSelections = this._buildFrameSelection(keepIndices);
 
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`input.gif ${frameSelections} -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`input.gif ${frameSelections} -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('删除帧失败');
+      throw new Error("删除帧失败");
     } catch (error) {
-      console.error('removeFrames error:', error);
+      console.error("removeFrames error:", error);
       throw error;
     }
   }
@@ -232,7 +310,11 @@ class GifEditor {
    * Duplicate a specific frame at a specific position
    * 复制帧功能
    */
-  async duplicateFrame(file: File, sourceIndex: number, insertAfter: number): Promise<File> {
+  async duplicateFrame(
+    file: File,
+    sourceIndex: number,
+    insertAfter: number,
+  ): Promise<File> {
     try {
       const info = await this.getGifInfo(file);
       const frameIndices = Array.from({ length: info.frameCount }, (_, i) => i);
@@ -251,18 +333,19 @@ class GifEditor {
       const frameSelection = this._buildFrameSelection(newOrder);
 
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`input.gif ${frameSelection} -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`input.gif ${frameSelection} -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('复制帧失败');
+      throw new Error("复制帧失败");
     } catch (error) {
-      console.error('duplicateFrame error:', error);
+      console.error("duplicateFrame error:", error);
       throw error;
     }
   }
@@ -278,7 +361,13 @@ class GifEditor {
    * Compress GIF with given optimization level and optional lossy compression
    * 压缩功能
    */
-  async compress(file: File, level: string = 'O2', lossy?: number, colors?: number, scale?: number): Promise<File> {
+  async compress(
+    file: File,
+    level: string = "O2",
+    lossy?: number,
+    colors?: number,
+    scale?: number,
+  ): Promise<File> {
     try {
       const commands: string[] = [];
 
@@ -296,25 +385,29 @@ class GifEditor {
         opts.push(`--scale=${scale}`);
       }
 
-      const optStr = opts.join(' ');
+      const optStr = opts.join(" ");
       commands.push(`${optStr} input.gif -o /out/output.gif`);
-      console.log('[compress] command:', commands);
+      console.log("[compress] command:", commands);
 
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: commands
+        input: [{ file, name: "input.gif" }],
+        command: commands,
       });
 
-      console.log('[compress] gifsicle result:', result.map(f => f.name));
+      console.log(
+        "[compress] gifsicle result:",
+        result.map((f) => f.name),
+      );
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('压缩失败：gifsicle 未返回输出文件');
+      throw new Error("压缩失败：gifsicle 未返回输出文件");
     } catch (error) {
-      console.error('[compress] error:', error);
+      console.error("[compress] error:", error);
       throw error;
     }
   }
@@ -322,7 +415,12 @@ class GifEditor {
   /**
    * Resize the GIF to specified dimensions
    */
-  async resize(file: File, width?: number, height?: number, method?: string): Promise<File> {
+  async resize(
+    file: File,
+    width?: number,
+    height?: number,
+    method?: string,
+  ): Promise<File> {
     try {
       let sizeParam: string;
       if (width && height) {
@@ -332,26 +430,27 @@ class GifEditor {
       } else if (height) {
         sizeParam = `_x${height}`;
       } else {
-        throw new Error('必须指定宽度或高度');
+        throw new Error("必须指定宽度或高度");
       }
 
-      const methodFlag = method ? `--resize-method ${method}` : '';
+      const methodFlag = method ? `--resize-method ${method}` : "";
 
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
+        input: [{ file, name: "input.gif" }],
         command: [
-          `${methodFlag} --resize ${sizeParam} input.gif -o /out/output.gif`
-        ]
+          `${methodFlag} --resize ${sizeParam} input.gif -o /out/output.gif`,
+        ],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('调整尺寸失败');
+      throw new Error("调整尺寸失败");
     } catch (error) {
-      console.error('resize error:', error);
+      console.error("resize error:", error);
       throw error;
     }
   }
@@ -362,18 +461,19 @@ class GifEditor {
   async scale(file: File, factor: number): Promise<File> {
     try {
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`--scale ${factor} -O2 input.gif -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`--scale ${factor} -O2 input.gif -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('缩放失败');
+      throw new Error("缩放失败");
     } catch (error) {
-      console.error('scale error:', error);
+      console.error("scale error:", error);
       throw error;
     }
   }
@@ -384,18 +484,19 @@ class GifEditor {
   async rotate(file: File, degrees: 90 | 180 | 270): Promise<File> {
     try {
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`--rotate-${degrees} input.gif -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`--rotate-${degrees} input.gif -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('旋转失败');
+      throw new Error("旋转失败");
     } catch (error) {
-      console.error('rotate error:', error);
+      console.error("rotate error:", error);
       throw error;
     }
   }
@@ -417,18 +518,19 @@ class GifEditor {
       }
 
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`${delayCmds.join(' ')} input.gif -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`${delayCmds.join(" ")} input.gif -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('调整速度失败');
+      throw new Error("调整速度失败");
     } catch (error) {
-      console.error('changeSpeed error:', error);
+      console.error("changeSpeed error:", error);
       throw error;
     }
   }
@@ -439,21 +541,22 @@ class GifEditor {
   async merge(files: File[]): Promise<File> {
     try {
       const inputs = files.map((file, i) => ({ file, name: `${i + 1}.gif` }));
-      const fileNames = inputs.map(inp => inp.name).join(' ');
+      const fileNames = inputs.map((inp) => inp.name).join(" ");
 
       const result = await gifsicle.run({
         input: inputs,
-        command: [`--merge ${fileNames} -o /out/output.gif`]
+        command: [`--merge ${fileNames} -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('合并失败');
+      throw new Error("合并失败");
     } catch (error) {
-      console.error('merge error:', error);
+      console.error("merge error:", error);
       throw error;
     }
   }
@@ -461,21 +564,30 @@ class GifEditor {
   /**
    * Crop the GIF to a specific region
    */
-  async crop(file: File, x: number, y: number, width: number, height: number): Promise<File> {
+  async crop(
+    file: File,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): Promise<File> {
     try {
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`--crop ${x},${y}+${width}x${height} input.gif -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [
+          `--crop ${x},${y}+${width}x${height} input.gif -o /out/output.gif`,
+        ],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('裁剪失败');
+      throw new Error("裁剪失败");
     } catch (error) {
-      console.error('crop error:', error);
+      console.error("crop error:", error);
       throw error;
     }
   }
@@ -487,18 +599,19 @@ class GifEditor {
   async setLoopCount(file: File, count: number): Promise<File> {
     try {
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`--loopcount=${count} input.gif -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`--loopcount=${count} input.gif -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('设置循环次数失败');
+      throw new Error("设置循环次数失败");
     } catch (error) {
-      console.error('setLoopCount error:', error);
+      console.error("setLoopCount error:", error);
       throw error;
     }
   }
@@ -509,25 +622,28 @@ class GifEditor {
   async reverse(file: File): Promise<File> {
     try {
       const result = await gifsicle.run({
-        input: [{ file, name: 'input.gif' }],
-        command: [`input.gif #-1-0 -o /out/output.gif`]
+        input: [{ file, name: "input.gif" }],
+        command: [`input.gif #-1-0 -o /out/output.gif`],
       });
 
       if (result.length > 0) {
-        const outFile = result.find(f => f.name === 'output.gif') || result[0];
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
         return outFile as File;
       }
 
-      throw new Error('翻转失败');
+      throw new Error("翻转失败");
     } catch (error) {
-      console.error('reverse error:', error);
+      console.error("reverse error:", error);
       throw error;
     }
   }
 
   // --- Private helpers ---
 
-  private _getDimensions(file: File): Promise<{ width: number; height: number }> {
+  private _getDimensions(
+    file: File,
+  ): Promise<{ width: number; height: number }> {
     return new Promise((resolve, reject) => {
       const img = new Image();
       const url = URL.createObjectURL(file);
@@ -537,7 +653,7 @@ class GifEditor {
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
-        reject(new Error('无法加载图片'));
+        reject(new Error("无法加载图片"));
       };
       img.src = url;
     });
@@ -548,7 +664,7 @@ class GifEditor {
    * E.g., [0, 1, 2, 5, 6] => "#0-2 #5-6"
    */
   private _buildFrameSelection(indices: number[]): string {
-    if (indices.length === 0) return '';
+    if (indices.length === 0) return "";
 
     const sorted = [...indices].sort((a, b) => a - b);
     const ranges: string[] = [];
@@ -566,7 +682,7 @@ class GifEditor {
     }
     ranges.push(start === end ? `#${start}` : `#${start}-${end}`);
 
-    return ranges.join(' ');
+    return ranges.join(" ");
   }
 }
 

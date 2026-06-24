@@ -36,6 +36,7 @@
     "vue-tsc": "^3.3.3"
   },
   "dependencies": {
-    "gifsicle-wasm-browser": "^1.5.19"
+    "gifsicle-wasm-browser": "^1.5.19",
+    "gifuct-js": "^2.1.2"
   }
 }
