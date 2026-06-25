@@ -65,46 +65,25 @@ function parseGifInfoText(
 
 class GifEditor {
   /**
-   * Get GIF file information using gifuct-js (accurate frame count & delays)
+   * Get GIF file information
    */
   async getGifInfo(file: File): Promise<GifInfo> {
     const dimensions = await this._getDimensions(file);
 
     try {
-      const buffer = await file.arrayBuffer();
-      const gif = parseGIF(buffer);
-      const frames = decompressFrames(gif, false);
-
-      const delays = frames.map((f) => f.delay || 10);
-
-      return {
-        width: dimensions.width,
-        height: dimensions.height,
-        frameCount: frames.length,
-        fileSize: file.size,
-        loopCount: (gif as any).gce?.loopCount ?? 0,
-        delays,
-      };
-    } catch (error) {
-      console.error("[getGifInfo] error, using fallback:", error);
-      // Fallback to gifsicle-based approach
-      return this._getGifInfoFallback(file, dimensions);
-    }
-  }
-
-  /**
-   * Fallback: get GIF info via gifsicle when gifuct-js fails
-   */
-  private async _getGifInfoFallback(
-    file: File,
-    dimensions: { width: number; height: number },
-  ): Promise<GifInfo> {
-    try {
+      // Use gifsicle --info to get detailed info
       const result = await gifsicle.run({
         input: [{ file, name: "input.gif" }],
         command: [`--info input.gif -o /out/info.txt`],
       });
 
+      console.log(
+        "[getGifInfo] result files:",
+        result.map((f) => f.name),
+      );
+
+      // --info outputs to stdout, which gifsicle-wasm-browser captures as a text file
+      // Find any text-like file in the result
       for (const f of result) {
         if (
           f.type === "text/plain" ||
@@ -112,6 +91,7 @@ class GifEditor {
           f.name === "info.txt"
         ) {
           const text = await f.text();
+          console.log("[getGifInfo] info text:", text);
           return parseGifInfoText(
             text,
             file.size,
@@ -121,6 +101,9 @@ class GifEditor {
         }
       }
 
+      // If no text output, check if the single result is the input file (info output went to stdout somehow)
+      // Fallback: use -e to count frames
+      console.log("[getGifInfo] no text output, using explode fallback");
       const frameCount = await this.getFrameCount(file);
       return {
         width: dimensions.width,
@@ -131,14 +114,15 @@ class GifEditor {
         delays: Array(frameCount || 1).fill(10),
       };
     } catch (error) {
-      console.error("[getGifInfoFallback] error:", error);
+      console.error("[getGifInfo] error, using fallback:", error);
+      const frameCount = await this.getFrameCount(file).catch(() => 1);
       return {
         width: dimensions.width,
         height: dimensions.height,
-        frameCount: 1,
+        frameCount,
         fileSize: file.size,
         loopCount: 0,
-        delays: [10],
+        delays: Array(frameCount).fill(10),
       };
     }
   }
@@ -165,10 +149,11 @@ class GifEditor {
   }
 
   /**
-   * Extract all frames from a GIF as complete composited images.
-   * Uses gifuct-js for accurate parsing and Canvas compositing with proper
-   * disposal method handling — this fixes the issue where gifsicle -e outputs
-   * raw partial-frame patches instead of full-canvas images.
+   * Extract all frames from a GIF as **complete composited images**.
+   *
+   * Uses gifuct-js to parse raw frame data + Canvas to composite each full frame.
+   * This correctly handles GIF disposal methods so every output frame is a standalone
+   * image — unlike gifsicle -e which outputs partial delta-patches.
    */
   async extractFrames(
     file: File,
@@ -177,59 +162,72 @@ class GifEditor {
     const gif = parseGIF(buffer);
     const rawFrames = decompressFrames(gif, true); // buildImagePatches=true
 
-    if (!rawFrames.length) {
-      throw new Error("GIF 中没有找到帧数据");
-    }
+    if (!rawFrames.length) throw new Error("GIF 中没有找到帧数据");
 
     const width = gif.lsd.width;
     const height = gif.lsd.height;
     const delays: number[] = rawFrames.map((f) => f.delay || 10);
 
-    // Offscreen canvas for compositing full frames
+    // Canvas where we accumulate the full composited image
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d")!;
 
-    // Previous canvas snapshot for disposal method 3 (restore to previous)
-    let previousCanvasData: ImageData | null = null;
+    // Initialize with GIF background color
+    const bgColor = this._getBgColor(gif);
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, width, height);
 
-    const frameBlobs: Blob[] = [];
+    // Snapshot storage for disposal method 3 (restore to previous)
+    let prevSnapshot: ImageData | null = null;
+
+    const blobs: Blob[] = [];
 
     for (let i = 0; i < rawFrames.length; i++) {
-      const frame = rawFrames[i];
-      const { dims, patch, disposalType } = frame;
+      const f = rawFrames[i];
+      const { dims, patch, disposalType } = f;
 
-      // Save current state before drawing (for disposal method 3)
+      // 1) Save snapshot BEFORE drawing (needed for disposal type 3)
       if (disposalType === 3) {
-        previousCanvasData = ctx.getImageData(0, 0, width, height);
+        prevSnapshot = ctx.getImageData(0, 0, width, height);
       }
 
-      // Draw the frame patch onto the canvas at its correct position
-      if (patch) {
-        const imgData = ctx.createImageData(dims.width, dims.height);
+      // 2) Draw this frame's patch onto the canvas
+      //    使用临时 canvas + drawImage 进行 alpha 感知合成。
+      //    putImageData 会直接替换像素（包括 alpha 通道），导致帧补丁中的
+      //    透明像素覆盖底层内容。drawImage 会正确混合，透明像素让底层内容
+      //    透出，从而完美保留 GIF 中不变的部分。
+      if (patch && patch.length > 0) {
+        const tempCanvas = document.createElement("canvas");
+        tempCanvas.width = dims.width;
+        tempCanvas.height = dims.height;
+        const tempCtx = tempCanvas.getContext("2d")!;
+        const imgData = tempCtx.createImageData(dims.width, dims.height);
         imgData.data.set(patch);
-        ctx.putImageData(imgData, dims.left, dims.top);
+        tempCtx.putImageData(imgData, 0, 0);
+        ctx.drawImage(tempCanvas, dims.left, dims.top);
       }
 
-      // Capture the fully composited frame as PNG blob
+      // 3) Capture the fully composited frame
       const blob = await new Promise<Blob>((resolve) => {
         canvas.toBlob((b) => resolve(b!), "image/png");
       });
-      frameBlobs.push(blob);
+      blobs.push(blob);
 
-      // Handle disposal method AFTER capturing the frame
+      // 4) Apply disposal method so the NEXT frame starts from correct state
       if (disposalType === 2) {
-        // Restore to background color (clear the area this frame covered)
-        ctx.clearRect(dims.left, dims.top, dims.width, dims.height);
-      } else if (disposalType === 3 && previousCanvasData) {
-        // Restore to previous canvas state
-        ctx.putImageData(previousCanvasData, 0, 0);
+        // Restore to background in area this frame covered
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(dims.left, dims.top, dims.width, dims.height);
+      } else if (disposalType === 3 && prevSnapshot) {
+        // Restore to state before this frame was drawn
+        ctx.putImageData(prevSnapshot, 0, 0);
       }
-      // disposalType 0/1: do nothing, leave pixels in place for next frame
+      // disposalType 0/1: leave pixels in place
     }
 
-    return { frames: frameBlobs, delays };
+    return { frames: blobs, delays };
   }
 
   /**
@@ -621,9 +619,32 @@ class GifEditor {
    */
   async reverse(file: File): Promise<File> {
     try {
-      const result = await gifsicle.run({
+      // 第一步：--unoptimize(-U) 展开每帧为完整图像，--explode(-e) 导出每帧为单独 GIF 文件。
+      // 这样每帧都是独立的完整图像，不依赖前一帧的状态。
+      const explodeResult = await gifsicle.run({
         input: [{ file, name: "input.gif" }],
-        command: [`input.gif #-1-0 -o /out/output.gif`],
+        command: [`-U -e input.gif -o /out/frame`],
+      });
+
+      // 过滤掉非帧文件（如 .txt、.json 元数据）
+      const frames = explodeResult.filter(
+        (f) => !f.name.endsWith(".txt") && !f.name.endsWith(".json"),
+      );
+
+      if (frames.length <= 1) return file;
+
+      // 第二步：反向排序帧文件，然后合并成 GIF。
+      // 手动反向排序避免了 #-1-0 帧选择语法可能导致的 disposal 方法处理问题。
+      const reversed = [...frames].reverse();
+      const inputs = reversed.map((f, i) => ({
+        file: f,
+        name: `rev${i}.gif`,
+      }));
+      const fileNames = inputs.map((inp) => inp.name).join(" ");
+
+      const result = await gifsicle.run({
+        input: inputs,
+        command: [`--merge ${fileNames} -o /out/output.gif`],
       });
 
       if (result.length > 0) {
@@ -657,6 +678,22 @@ class GifEditor {
       };
       img.src = url;
     });
+  }
+
+  /**
+   * Get the background color from a parsed GIF's Global Color Table.
+   * Falls back to white if no GCT or bg color index is available.
+   */
+  private _getBgColor(gif: any): string {
+    if (
+      gif.gct &&
+      gif.lsd?.bgColorIndex != null &&
+      gif.gct[gif.lsd.bgColorIndex]
+    ) {
+      const [r, g, b] = gif.gct[gif.lsd.bgColorIndex];
+      return `rgb(${r},${g},${b})`;
+    }
+    return "#ffffff";
   }
 
   /**
