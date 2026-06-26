@@ -390,88 +390,6 @@
                 导出
               </button>
             </div>
-          </div>
-        </div>
-
-        <!-- ======== 压缩 ======== -->
-        <div v-show="activeTab === 'compress'" class="tab-content">
-          <div class="section">
-            <h4>优化等级</h4>
-            <div class="radio-row">
-              <label
-                v-for="level in ['O1', 'O2', 'O3']"
-                :key="level"
-                class="radio-item"
-                :class="{ active: compressLevel === level }"
-              >
-                <input type="radio" v-model="compressLevel" :value="level" />
-                <span>{{
-                  level === "O1" ? "快速" : level === "O2" ? "标准" : "极致"
-                }}</span>
-              </label>
-            </div>
-
-            <div class="section-divider"></div>
-
-            <h4>有损压缩</h4>
-            <p class="desc">
-              值越大压缩率越高，推荐 30–60。设为 0 关闭有损压缩。
-            </p>
-            <div class="slider-row">
-              <input
-                type="range"
-                v-model.number="lossyValue"
-                min="0"
-                max="200"
-                class="slider"
-              />
-              <span class="slider-val">{{ lossyValue }}</span>
-            </div>
-
-            <div class="section-divider"></div>
-
-            <h4>颜色限制</h4>
-            <select v-model.number="colorsValue" class="select">
-              <option :value="0">不限制</option>
-              <option :value="256">256 色</option>
-              <option :value="128">128 色</option>
-              <option :value="64">64 色</option>
-              <option :value="32">32 色</option>
-            </select>
-
-            <div class="section-divider"></div>
-
-            <h4>缩放</h4>
-            <div class="chip-row">
-              <button
-                v-for="s in [1, 0.75, 0.5, 0.25]"
-                :key="s"
-                class="chip"
-                :class="{ active: scaleValue === s }"
-                @click="scaleValue = s"
-              >
-                {{ s === 1 ? "原尺寸" : s * 100 + "%" }}
-              </button>
-            </div>
-
-            <button
-              class="btn btn-primary btn-lg"
-              @click="doCompress"
-              :disabled="processing"
-            >
-              <svg
-                class="icon-sm"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-              </svg>
-              开始压缩
-            </button>
 
             <div class="section-divider"></div>
 
@@ -507,7 +425,7 @@
 
             <div class="section-divider"></div>
 
-            <h4>其他</h4>
+            <h4>其他操作</h4>
             <div class="inline-row" style="flex-wrap: wrap; gap: 6px">
               <button
                 class="btn-ghost btn-sm"
@@ -587,17 +505,12 @@ const processing = ref(false);
 const processingMessage = ref("");
 const dragOver = ref(false);
 
-const activeTab = ref<"extract" | "compress">("extract");
+const activeTab = ref<"extract">("extract");
 const tabs = [
   {
     id: "extract" as const,
     label: "抽帧",
     icon: '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/>',
-  },
-  {
-    id: "compress" as const,
-    label: "压缩",
-    icon: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
   },
 ];
 
@@ -612,10 +525,6 @@ const dragIndex = ref<number | null>(null);
 const dragOverIndex = ref<number | null>(null);
 const dragInsertSide = ref<"left" | "right">("right");
 
-const compressLevel = ref<"O1" | "O2" | "O3">("O2");
-const lossyValue = ref(40);
-const colorsValue = ref(0);
-const scaleValue = ref(1);
 const resizeWidth = ref<number | null>(null);
 const resizeHeight = ref<number | null>(null);
 const keepRatio = ref(true);
@@ -911,23 +820,6 @@ const exportSingleFrame = async () => {
   } finally {
     processing.value = false;
   }
-};
-
-const doCompress = async () => {
-  if (!gifFile.value) return;
-  await runOperation(
-    "正在压缩 GIF...",
-    async (editor) => {
-      return editor.compress(
-        gifFile.value!,
-        compressLevel.value,
-        lossyValue.value || undefined,
-        colorsValue.value || undefined,
-        scaleValue.value < 1 ? scaleValue.value : undefined,
-      );
-    },
-    true,
-  );
 };
 
 const doResize = async () => {

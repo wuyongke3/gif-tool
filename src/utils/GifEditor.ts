@@ -406,61 +406,6 @@ class GifEditor {
   }
 
   /**
-   * Compress GIF with given optimization level and optional lossy compression
-   * 压缩功能
-   */
-  async compress(
-    file: File,
-    level: string = "O2",
-    lossy?: number,
-    colors?: number,
-    scale?: number,
-  ): Promise<File> {
-    try {
-      const commands: string[] = [];
-
-      // Build optimization flags
-      const opts: string[] = [];
-      opts.push(`-${level}`);
-
-      if (lossy !== undefined && lossy > 0 && lossy <= 200) {
-        opts.push(`--lossy=${lossy}`);
-      }
-      if (colors !== undefined && colors > 0 && colors <= 256) {
-        opts.push(`--colors=${colors}`);
-      }
-      if (scale !== undefined && scale > 0 && scale < 1) {
-        opts.push(`--scale=${scale}`);
-      }
-
-      const optStr = opts.join(" ");
-      commands.push(`${optStr} input.gif -o /out/output.gif`);
-      console.log("[compress] command:", commands);
-
-      const result = await gifsicle.run({
-        input: [{ file, name: "input.gif" }],
-        command: commands,
-      });
-
-      console.log(
-        "[compress] gifsicle result:",
-        result.map((f) => f.name),
-      );
-
-      if (result.length > 0) {
-        const outFile =
-          result.find((f) => f.name === "output.gif") || result[0];
-        return outFile as File;
-      }
-
-      throw new Error("压缩失败：gifsicle 未返回输出文件");
-    } catch (error) {
-      console.error("[compress] error:", error);
-      throw error;
-    }
-  }
-
-  /**
    * Resize the GIF to specified dimensions
    */
   async resize(
