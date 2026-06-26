@@ -1,5 +1,4 @@
 import gifsicle from "gifsicle-wasm-browser";
-import { parseGIF, decompressFrames } from "gifuct-js";
 
 export interface GifInfo {
   width: number;
@@ -151,80 +150,100 @@ class GifEditor {
   /**
    * Extract all frames from a GIF as **complete composited images**.
    *
-   * Uses gifuct-js to parse raw frame data + Canvas to composite each full frame.
-   * This correctly handles GIF disposal methods so every output frame is a standalone
-   * image — unlike gifsicle -e which outputs partial delta-patches.
+   * 使用 gifsicle --unoptimize --explode 导出每帧为独立 GIF 文件，
+   * 然后转换为 PNG blob。这完全依赖 gifsicle 的专业 GIF 解码能力，
+   * 正确处理全局/局部颜色表、透明索引、disposal 方法等所有细节，
+   * 避免手动解码（gifuct-js）可能引入的颜色淡化或透明度处理问题。
+   *
+   * 缺点：内存占用更高（每帧都是独立 GIF 文件），但换来高质量和正确性。
    */
   async extractFrames(
     file: File,
   ): Promise<{ frames: Blob[]; delays: number[] }> {
-    const buffer = await file.arrayBuffer();
-    const gif = parseGIF(buffer);
-    const rawFrames = decompressFrames(gif, true); // buildImagePatches=true
+    // 第一步：用 gifsicle -U -e 导出每帧为独立 GIF 文件
+    // -U (--unoptimize) 展开每帧为完整图像
+    // -e (--explode) 导出每帧为单独文件
+    const explodeResult = await gifsicle.run({
+      input: [{ file, name: "input.gif" }],
+      command: [`-U -e input.gif -o /out/frame`],
+    });
 
-    if (!rawFrames.length) throw new Error("GIF 中没有找到帧数据");
+    // 过滤掉非帧文件（如 .txt、.json 元数据）
+    const frameFiles = explodeResult.filter(
+      (f) => !f.name.endsWith(".txt") && !f.name.endsWith(".json"),
+    );
 
-    const width = gif.lsd.width;
-    const height = gif.lsd.height;
-    const delays: number[] = rawFrames.map((f) => f.delay || 10);
+    if (!frameFiles.length) throw new Error("GIF 中没有找到帧数据");
 
-    // Canvas where we accumulate the full composited image
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d")!;
+    // 第二步：用 gifsicle --info 获取每帧的 delay
+    // 先获取整体 GIF 信息，gifsicle --info 会列出每帧的 delay
+    const delays: number[] = [];
+    try {
+      const infoResult = await gifsicle.run({
+        input: [{ file, name: "input.gif" }],
+        command: [`--info input.gif -o /out/info.txt`],
+      });
+      const infoFile = infoResult.find(
+        (f) => f.type === "text/plain" || f.name.endsWith(".txt"),
+      );
+      if (infoFile) {
+        const infoText = await infoFile.text();
+        // 解析每个 "image #N" 行中的 delay (格式如 "delay 10ms" 或 "0.1s")
+        const lines = infoText.split("\n");
+        for (const line of lines) {
+          if (line.match(/image #\d+/i)) {
+            const delayMatch = line.match(/(\d+(?:\.\d+)?)s/i);
+            if (delayMatch) {
+              delays.push(Math.round(parseFloat(delayMatch[1]) * 100));
+            } else {
+              const msMatch = line.match(/(\d+)ms/i);
+              if (msMatch) {
+                delays.push(parseInt(msMatch[1]));
+              } else {
+                delays.push(10); // 默认 0.1s
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // 获取 delay 失败时用默认值
+      delays.length = frameFiles.length;
+      delays.fill(10);
+    }
 
-    // Initialize with GIF background color
-    const bgColor = this._getBgColor(gif);
-    ctx.fillStyle = bgColor;
-    ctx.fillRect(0, 0, width, height);
+    // 确保 delays 数量和帧数匹配
+    while (delays.length < frameFiles.length) delays.push(10);
 
-    // Snapshot storage for disposal method 3 (restore to previous)
-    let prevSnapshot: ImageData | null = null;
-
+    // 第三步：将每个 GIF 帧文件转换为 PNG blob（保持完整颜色，无压缩损失）
     const blobs: Blob[] = [];
-
-    for (let i = 0; i < rawFrames.length; i++) {
-      const f = rawFrames[i];
-      const { dims, patch, disposalType } = f;
-
-      // 1) Save snapshot BEFORE drawing (needed for disposal type 3)
-      if (disposalType === 3) {
-        prevSnapshot = ctx.getImageData(0, 0, width, height);
-      }
-
-      // 2) Draw this frame's patch onto the canvas
-      //    使用临时 canvas + drawImage 进行 alpha 感知合成。
-      //    putImageData 会直接替换像素（包括 alpha 通道），导致帧补丁中的
-      //    透明像素覆盖底层内容。drawImage 会正确混合，透明像素让底层内容
-      //    透出，从而完美保留 GIF 中不变的部分。
-      if (patch && patch.length > 0) {
-        const tempCanvas = document.createElement("canvas");
-        tempCanvas.width = dims.width;
-        tempCanvas.height = dims.height;
-        const tempCtx = tempCanvas.getContext("2d")!;
-        const imgData = tempCtx.createImageData(dims.width, dims.height);
-        imgData.data.set(patch);
-        tempCtx.putImageData(imgData, 0, 0);
-        ctx.drawImage(tempCanvas, dims.left, dims.top);
-      }
-
-      // 3) Capture the fully composited frame
-      const blob = await new Promise<Blob>((resolve) => {
-        canvas.toBlob((b) => resolve(b!), "image/png");
+    for (const frameFile of frameFiles) {
+      // 直接将 GIF 帧转为 PNG（通过 Canvas）
+      // GIF 帧已经是完整图像，用 Image 加载后绘制到 Canvas 再转 PNG
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        const img = new Image();
+        const url = URL.createObjectURL(frameFile);
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          const canvas = document.createElement("canvas");
+          canvas.width = img.width;
+          canvas.height = img.height;
+          const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+          // 禁用 alpha blending，直接复制像素
+          ctx.globalCompositeOperation = "copy";
+          ctx.drawImage(img, 0, 0);
+          canvas.toBlob((b) => {
+            if (b) resolve(b);
+            else reject(new Error("无法转换帧为 PNG"));
+          }, "image/png");
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error("无法加载帧图像"));
+        };
+        img.src = url;
       });
       blobs.push(blob);
-
-      // 4) Apply disposal method so the NEXT frame starts from correct state
-      if (disposalType === 2) {
-        // Restore to background in area this frame covered
-        ctx.fillStyle = bgColor;
-        ctx.fillRect(dims.left, dims.top, dims.width, dims.height);
-      } else if (disposalType === 3 && prevSnapshot) {
-        // Restore to state before this frame was drawn
-        ctx.putImageData(prevSnapshot, 0, 0);
-      }
-      // disposalType 0/1: leave pixels in place
     }
 
     return { frames: blobs, delays };
@@ -256,15 +275,28 @@ class GifEditor {
   /**
    * Remove frames from a GIF at specified indices (0-based)
    * 抽帧 - 删除指定帧
+   *
+   * 使用 explode + merge 模式确保每帧都是完整图像，
+   * 避免 delta 补丁导致的显示问题。
    */
   async removeFrames(file: File, indicesToRemove: number[]): Promise<File> {
     try {
       if (indicesToRemove.length === 0) return file;
 
-      // Build the frame selection: keep all frames except those to remove
-      // Use gifsicle's frame selection syntax: #0 #1-3 #5 etc.
-      const info = await this.getGifInfo(file);
-      const allIndices = Array.from({ length: info.frameCount }, (_, i) => i);
+      // 第一步：--unoptimize(-U) 展开每帧为完整图像，--explode(-e) 导出每帧为单独 GIF 文件
+      const explodeResult = await gifsicle.run({
+        input: [{ file, name: "input.gif" }],
+        command: [`-U -e input.gif -o /out/frame`],
+      });
+
+      const frames = explodeResult.filter(
+        (f) => !f.name.endsWith(".txt") && !f.name.endsWith(".json"),
+      );
+
+      if (frames.length === 0) throw new Error("无法提取帧");
+
+      // 第二步：过滤掉要删除的帧，保留其余帧
+      const allIndices = Array.from({ length: frames.length }, (_, i) => i);
       const keepIndices = allIndices.filter(
         (i) => !indicesToRemove.includes(i),
       );
@@ -273,12 +305,14 @@ class GifEditor {
         throw new Error("不能删除所有帧");
       }
 
-      // Build frame selection string
-      const frameSelections = this._buildFrameSelection(keepIndices);
+      // 第三步：按保留顺序选取帧文件，用 --merge 合成（不做优化）
+      const ordered = keepIndices.map((i) => frames[i]).filter(Boolean);
+      const inputs = ordered.map((f, i) => ({ file: f, name: `f${i}.gif` }));
+      const fileNames = inputs.map((inp) => inp.name).join(" ");
 
       const result = await gifsicle.run({
-        input: [{ file, name: "input.gif" }],
-        command: [`input.gif ${frameSelections} -o /out/output.gif`],
+        input: inputs,
+        command: [`--merge ${fileNames} -o /out/output.gif`],
       });
 
       if (result.length > 0) {
@@ -307,6 +341,9 @@ class GifEditor {
   /**
    * Duplicate a specific frame at a specific position
    * 复制帧功能
+   *
+   * 使用 explode + merge 模式确保每帧都是完整图像，
+   * 避免 delta 补丁导致的显示问题。
    */
   async duplicateFrame(
     file: File,
@@ -314,25 +351,38 @@ class GifEditor {
     insertAfter: number,
   ): Promise<File> {
     try {
-      const info = await this.getGifInfo(file);
-      const frameIndices = Array.from({ length: info.frameCount }, (_, i) => i);
+      // 第一步：--unoptimize(-U) 展开每帧为完整图像，--explode(-e) 导出每帧为单独 GIF 文件
+      const explodeResult = await gifsicle.run({
+        input: [{ file, name: "input.gif" }],
+        command: [`-U -e input.gif -o /out/frame`],
+      });
 
-      // Insert a copy of sourceIndex at position insertAfter+1
-      const insertIdx = Math.min(insertAfter + 1, info.frameCount);
+      const frames = explodeResult.filter(
+        (f) => !f.name.endsWith(".txt") && !f.name.endsWith(".json"),
+      );
+
+      if (frames.length === 0) throw new Error("无法提取帧");
+
+      // 第二步：构建新的帧顺序（包含重复帧）
+      // 在 insertAfter+1 位置插入 sourceIndex 的副本
+      const insertIdx = Math.min(insertAfter + 1, frames.length);
       const newOrder: number[] = [];
       for (let i = 0; i < insertIdx; i++) {
         newOrder.push(i);
       }
-      newOrder.push(sourceIndex);
-      for (let i = insertIdx; i < info.frameCount; i++) {
+      newOrder.push(sourceIndex); // 插入重复帧
+      for (let i = insertIdx; i < frames.length; i++) {
         newOrder.push(i);
       }
 
-      const frameSelection = this._buildFrameSelection(newOrder);
+      // 第三步：按新顺序选取帧文件（重复帧会选取同一个文件两次），用 --merge 合成
+      const ordered = newOrder.map((i) => frames[i]).filter(Boolean);
+      const inputs = ordered.map((f, i) => ({ file: f, name: `f${i}.gif` }));
+      const fileNames = inputs.map((inp) => inp.name).join(" ");
 
       const result = await gifsicle.run({
-        input: [{ file, name: "input.gif" }],
-        command: [`input.gif ${frameSelection} -o /out/output.gif`],
+        input: inputs,
+        command: [`--merge ${fileNames} -o /out/output.gif`],
       });
 
       if (result.length > 0) {
@@ -678,48 +728,6 @@ class GifEditor {
       };
       img.src = url;
     });
-  }
-
-  /**
-   * Get the background color from a parsed GIF's Global Color Table.
-   * Falls back to white if no GCT or bg color index is available.
-   */
-  private _getBgColor(gif: any): string {
-    if (
-      gif.gct &&
-      gif.lsd?.bgColorIndex != null &&
-      gif.gct[gif.lsd.bgColorIndex]
-    ) {
-      const [r, g, b] = gif.gct[gif.lsd.bgColorIndex];
-      return `rgb(${r},${g},${b})`;
-    }
-    return "#ffffff";
-  }
-
-  /**
-   * Build gifsicle frame selection string from array of frame indices
-   * E.g., [0, 1, 2, 5, 6] => "#0-2 #5-6"
-   */
-  private _buildFrameSelection(indices: number[]): string {
-    if (indices.length === 0) return "";
-
-    const sorted = [...indices].sort((a, b) => a - b);
-    const ranges: string[] = [];
-    let start = sorted[0];
-    let end = sorted[0];
-
-    for (let i = 1; i < sorted.length; i++) {
-      if (sorted[i] === end + 1) {
-        end = sorted[i];
-      } else {
-        ranges.push(start === end ? `#${start}` : `#${start}-${end}`);
-        start = sorted[i];
-        end = sorted[i];
-      }
-    }
-    ranges.push(start === end ? `#${start}` : `#${start}-${end}`);
-
-    return ranges.join(" ");
   }
 }
 
