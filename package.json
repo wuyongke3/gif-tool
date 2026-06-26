@@ -2,7 +2,27 @@
   "name": "gif-toolbox",
   "version": "1.0.0",
   "main": "dist-electron/main/index.js",
-  "description": "GIF 工具箱 — 抽帧、压缩、编辑 GIF 文件",
+  "description": "GIF Toolbox — Professional desktop GIF editor with lossless frame processing, frame extraction, reorder, resize, rotate, and reverse",
+  "keywords": [
+    "gif",
+    "gif-editor",
+    "gif-toolbox",
+    "gif-frame-extractor",
+    "gif-frame-removal",
+    "gif-reorder",
+    "gif-resize",
+    "gif-rotate",
+    "gif-reverse",
+    "gifsicle",
+    "gifsicle-gui",
+    "electron",
+    "electron-app",
+    "vue3",
+    "typescript",
+    "desktop-app",
+    "gif-animation",
+    "gif-processing"
+  ],
   "author": {
     "name": "easygo",
     "url": "https://github.com/wuyongke3"
