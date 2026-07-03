@@ -1,0 +1,45 @@
+{
+  "name": "gif-toolbox-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for GIF Toolbox - Professional GIF processing tools for AI assistants",
+  "keywords": [
+    "mcp",
+    "gif",
+    "gif-editor",
+    "gif-toolbox",
+    "gifsicle",
+    "model-context-protocol",
+    "ai-tool"
+  ],
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "gif-toolbox-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node dist/index.js"
+  },
+  "author": {
+    "name": "easygo",
+    "url": "https://github.com/wuyongke3"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wuyongke3/gif-toolbox"
+  },
+  "homepage": "https://github.com/wuyongke3/gif-toolbox#readme",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "gifsicle-wasm-browser": "^1.5.19"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -278,10 +278,21 @@ class GifEditor {
    *
    * 使用 explode + merge 模式确保每帧都是完整图像，
    * 避免 delta 补丁导致的显示问题。
+   *
+   * @param file GIF 文件
+   * @param indicesToRemove 要删除的帧索引数组
+   * @param optimize 是否在完成后应用帧间优化（默认 true）
    */
-  async removeFrames(file: File, indicesToRemove: number[]): Promise<File> {
+  async removeFrames(
+    file: File,
+    indicesToRemove: number[],
+    optimize: boolean = true,
+  ): Promise<File> {
     try {
       if (indicesToRemove.length === 0) return file;
+
+      // 记录原文件大小，用于智能压缩
+      const originalSize = file.size;
 
       // 第一步：--unoptimize(-U) 展开每帧为完整图像，--explode(-e) 导出每帧为单独 GIF 文件
       const explodeResult = await gifsicle.run({
@@ -318,6 +329,12 @@ class GifEditor {
       if (result.length > 0) {
         const outFile =
           result.find((f) => f.name === "output.gif") || result[0];
+
+        // 第四步：如果 optimize=true，应用帧间优化以减小文件大小
+        // 传入原文件大小用于智能压缩判断
+        if (optimize) {
+          return this.compress(outFile as File, 3, originalSize);
+        }
         return outFile as File;
       }
 
@@ -344,13 +361,22 @@ class GifEditor {
    *
    * 使用 explode + merge 模式确保每帧都是完整图像，
    * 避免 delta 补丁导致的显示问题。
+   *
+   * @param file GIF 文件
+   * @param sourceIndex 要复制的帧索引
+   * @param insertAfter 在哪个位置之后插入
+   * @param optimize 是否在完成后应用帧间优化（默认 true）
    */
   async duplicateFrame(
     file: File,
     sourceIndex: number,
     insertAfter: number,
+    optimize: boolean = true,
   ): Promise<File> {
     try {
+      // 记录原文件大小，用于智能压缩
+      const originalSize = file.size;
+
       // 第一步：--unoptimize(-U) 展开每帧为完整图像，--explode(-e) 导出每帧为单独 GIF 文件
       const explodeResult = await gifsicle.run({
         input: [{ file, name: "input.gif" }],
@@ -388,6 +414,12 @@ class GifEditor {
       if (result.length > 0) {
         const outFile =
           result.find((f) => f.name === "output.gif") || result[0];
+
+        // 第四步：如果 optimize=true，应用帧间优化以减小文件大小
+        // 传入原文件大小用于智能压缩判断
+        if (optimize) {
+          return this.compress(outFile as File, 3, originalSize);
+        }
         return outFile as File;
       }
 
@@ -612,8 +644,11 @@ class GifEditor {
   /**
    * Reverse the GIF animation
    */
-  async reverse(file: File): Promise<File> {
+  async reverse(file: File, optimize: boolean = true): Promise<File> {
     try {
+      // 记录原文件大小，用于智能压缩
+      const originalSize = file.size;
+
       // 第一步：--unoptimize(-U) 展开每帧为完整图像，--explode(-e) 导出每帧为单独 GIF 文件。
       // 这样每帧都是独立的完整图像，不依赖前一帧的状态。
       const explodeResult = await gifsicle.run({
@@ -645,12 +680,98 @@ class GifEditor {
       if (result.length > 0) {
         const outFile =
           result.find((f) => f.name === "output.gif") || result[0];
+
+        // 第三步：如果 optimize=true，应用帧间优化以减小文件大小
+        // 传入原文件大小用于智能压缩判断
+        if (optimize) {
+          return this.compress(outFile as File, 3, originalSize);
+        }
         return outFile as File;
       }
 
       throw new Error("翻转失败");
     } catch (error) {
       console.error("reverse error:", error);
+      throw error;
+    }
+  }
+
+  /**
+   * Compress GIF using frame optimization
+   *
+   * 提供帧间优化（-O1/-O2/-O3）减小文件大小。
+   * 注意：帧间优化会重新启用 delta 压缩，但这在"抽帧后"是必要的，
+   * 因为 explode + merge 后每帧都是完整图像，文件可能变大。
+   *
+   * @param file GIF 文件
+   * @param level 优化等级 1-3（1=最快，3=最佳压缩）
+   * @param originalSize 原文件大小（可选，用于智能压缩）
+   * @returns 压缩后的 GIF 文件
+   */
+  async compress(
+    file: File,
+    level: 1 | 2 | 3 = 3,
+    originalSize?: number,
+  ): Promise<File> {
+    try {
+      // 先尝试压缩
+      const result = await gifsicle.run({
+        input: [{ file, name: "input.gif" }],
+        command: [`-O${level} input.gif -o /out/output.gif`],
+      });
+
+      if (result.length > 0) {
+        const outFile =
+          result.find((f) => f.name === "output.gif") || result[0];
+
+        // 如果提供了原文件大小，进行智能压缩检查
+        if (originalSize && originalSize > 0) {
+          const newSize = outFile.size;
+
+          // 如果压缩后还比原文件大，尝试更激进的优化策略
+          if (newSize > originalSize) {
+            console.warn(
+              `压缩后文件大小 (${newSize}) 大于原文件 (${originalSize})，尝试进一步优化`,
+            );
+
+            // 策略1：尝试用最强的 -O3（如果还没用）
+            if (level < 3) {
+              console.log("尝试使用 -O3 优化...");
+              return this.compress(file, 3, originalSize);
+            }
+
+            // 策略2：尝试无损的颜色表优化（使用 --colors 确保不超过256色）
+            // 这是安全的，因为 GIF 本身就是256色，重新优化颜色表不会损失颜色
+            const colorOptResult = await gifsicle.run({
+              input: [{ file, name: "input.gif" }],
+              command: [`-O3 --colors 256 input.gif -o /out/output2.gif`],
+            });
+
+            if (colorOptResult.length > 0) {
+              const colorOptFile = colorOptResult[0];
+              if (colorOptFile.size < newSize) {
+                console.log(
+                  `颜色表优化有效：${newSize} → ${colorOptFile.size}`,
+                );
+                return colorOptFile as File;
+              }
+            }
+
+            // 如果所有无损优化都无法减小到原文件大小，返回最佳压缩结果
+            // 并在控制台提示用户已达到无损压缩极限
+            console.warn(
+              `已达到无损压缩极限，压缩后 (${newSize}) 仍大于原文件 (${originalSize})。` +
+                `如需进一步减小，可使用有损压缩（减色、lossy、缩放）`,
+            );
+          }
+        }
+
+        return outFile as File;
+      }
+
+      throw new Error("压缩失败");
+    } catch (error) {
+      console.error("compress error:", error);
       throw error;
     }
   }

@@ -184,6 +184,50 @@ Step 3: gifsicle --merge f0.gif f1.gif f2.gif -o output.gif
 
 ---
 
+## MCP Server for AI Assistants
+
+本项目包含一个 MCP (Model Context Protocol) server，可让 Trae IDE、Claude 等 AI 助手直接调用 GIF 处理功能。
+
+### 安装
+
+```sh
+cd mcp
+npm install
+npm run build
+```
+
+### 在 Trae IDE 中配置
+
+在 Trae IDE 的 MCP 配置中添加：
+
+```json
+{
+  "mcpServers": {
+    "gif-toolbox": {
+      "command": "node",
+      "args": ["E:/code/electron-template/mcp/dist/index.js"]
+    }
+  }
+}
+```
+
+### 可用工具
+
+| 工具名           | 功能                 | 示例调用                        |
+| ---------------- | -------------------- | ------------------------------- |
+| `get_gif_info`   | 获取 GIF 基本信息    | AI: "检查这个 GIF 的帧数和尺寸" |
+| `extract_frames` | 提取所有帧为独立文件 | AI: "提取这个 GIF 的所有帧"     |
+| `remove_frames`  | 删除指定帧           | AI: "删除第 2、5、8 帧"         |
+| `reverse_gif`    | 倒放动画             | AI: "让这个 GIF 反向播放"       |
+| `resize_gif`     | 调整尺寸             | AI: "将 GIF 缩放到 400x300"     |
+| `rotate_gif`     | 旋转                 | AI: "旋转 90 度"                |
+
+当用户向 AI 提问涉及 GIF 处理时，AI 会自动调用这些工具完成任务。
+
+详细文档见 [mcp/README.md](mcp/README.md)。
+
+---
+
 ## License
 
 MIT License - feel free to use and modify.

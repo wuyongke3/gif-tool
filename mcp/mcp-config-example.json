@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "gif-toolbox": {
+      "command": "node",
+      "args": ["E:/code/electron-template/mcp/dist/index.js"],
+      "env": {}
+    }
+  }
+}
